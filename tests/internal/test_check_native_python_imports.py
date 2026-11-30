@@ -24,6 +24,7 @@ def native_root(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def _write(root: pathlib.Path, name: str, source: str) -> None:
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
     (root / name).write_text(source, encoding="utf-8")
 
 
@@ -94,22 +95,31 @@ def test_a_double_slash_in_a_string_is_not_a_comment(native_root: pathlib.Path) 
     assert _MODULE.find_violations(native_root) == ["url.rs:1: string literal names a ddtrace module"]
 
 
-def test_allows_grandfathered_literals(native_root: pathlib.Path) -> None:
+def test_allows_grandfathered_literals_only_in_their_file(native_root: pathlib.Path) -> None:
     _write(
         native_root,
-        "ok.rs",
+        "span/wire.rs",
         "\n".join(
             [
                 'let packb = py.import("ddtrace.internal._encoding")?;',
-                'const ACTIVATE_EVENT: &str = "ddtrace.context_provider.activate";',
                 'log_meta_struct_drop("ddtrace.internal._encoding.packb is unavailable");',
+            ]
+        ),
+    )
+    _write(native_root, "context_provider.rs", 'const ACTIVATE_EVENT: &str = "ddtrace.context_provider.activate";\n')
+    _write(
+        native_root,
+        "other.rs",
+        "\n".join(
+            [
                 'let sibling = py.import("_msgpack")?;',
                 'let temp = format!("ddtrace-pkg-{}", id);',
+                'const ACTIVATE_EVENT: &str = "ddtrace.context_provider.activate";',
             ]
         ),
     )
 
-    assert _MODULE.find_violations(native_root) == []
+    assert _MODULE.find_violations(native_root) == ["other.rs:3: string literal names a ddtrace module"]
 
 
 def test_reads_raw_string_content_not_the_code_inside_it(native_root: pathlib.Path) -> None:

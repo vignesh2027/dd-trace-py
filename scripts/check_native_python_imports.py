@@ -13,7 +13,7 @@ are ignored, so documentation may quote ddtrace paths.
 Two exemptions: the module argument of a pyo3 attribute such as
 #[pyclass(module = "ddtrace.internal.native._native")] declares the module a class is exposed
 in rather than depending on it, and ALLOWED_LITERALS grandfathers literals that predate the
-check.
+check, each only in the file that has it.
 
 Run: scripts/lint native-import-check
 """
@@ -47,14 +47,15 @@ TOKENS = re.compile(
 MODULE_ARG = re.compile(r"module\s*=\s*\Z")
 PYO3_ATTR = re.compile(r"#\[\s*(?:pyo3::)?(?:pyclass|pymodule|pyo3)\b")
 
-# Literals that predate this check. The packb import in span/wire.rs is replaced with the
-# sibling _msgpack import by the packer-split PR, which deletes that entry; the wire.rs log
-# message and the context_provider event name mention ddtrace modules without importing them.
+# Literals that predate this check, as (path under src/native, literal) so an entry cannot
+# excuse the same literal in another file. The packb import in span/wire.rs is replaced with the
+# sibling _msgpack import by the packer-split PR, which deletes both wire.rs entries; the wire.rs
+# log message and the context_provider event name mention ddtrace modules without importing them.
 ALLOWED_LITERALS = frozenset(
     {
-        "ddtrace.internal._encoding",
-        "ddtrace.internal._encoding.packb is unavailable",
-        "ddtrace.context_provider.activate",
+        ("span/wire.rs", "ddtrace.internal._encoding"),
+        ("span/wire.rs", "ddtrace.internal._encoding.packb is unavailable"),
+        ("context_provider.rs", "ddtrace.context_provider.activate"),
     }
 )
 
@@ -87,11 +88,12 @@ def find_violations(root: Path = NATIVE_DIR) -> list[str]:
     violations = []
     for path in sorted(root.rglob("*.rs")):
         source = path.read_text(encoding="utf-8")
+        native_path = path.relative_to(root).as_posix()
         for token in TOKENS.finditer(source):
             content = _content(token)
             if content is None or not (content == "ddtrace" or content.startswith("ddtrace.")):
                 continue
-            if content in ALLOWED_LITERALS or _declares_pyo3_module(source, token):
+            if (native_path, content) in ALLOWED_LITERALS or _declares_pyo3_module(source, token):
                 continue
             try:
                 rel = path.relative_to(ROOT)
