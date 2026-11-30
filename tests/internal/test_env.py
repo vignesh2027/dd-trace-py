@@ -421,8 +421,11 @@ def test_unregistered_registry_is_inert(monkeypatch, unregistered_env, caplog, c
 
 
 # The subprocess marker runs the function body in a child interpreter that does not see this module's
-# globals, so the path to a standalone copy of env.py travels through the child's environment.
-_ENV_PY_FILE = str(Path(__file__).parents[2] / "ddtrace" / "internal" / "settings" / "env.py")
+# globals, so the path to a standalone copy of env.py travels through the child's environment. It is the
+# file this process imported, not one derived from this test's location: CI removes the checkout's ddtrace/
+# and runs the tests against the installed wheel, so the source tree next to the tests may not have it.
+assert env_module.__file__ is not None  # imported above, so it is a file-backed module
+_ENV_PY_FILE = str(Path(env_module.__file__).resolve())
 
 
 @pytest.mark.subprocess(env={"DD_TEST_ENV_PY": _ENV_PY_FILE})
