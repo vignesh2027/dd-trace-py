@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import pickle
 from typing import Any
+from typing import Callable
 from typing import Iterator
 from unittest import mock
 
@@ -19,6 +21,7 @@ from ddtrace.profiling.collector.gc import GCCollector
 
 def test_start_installs_and_stop_removes_hooks() -> None:
     monitor: GCPauseMonitor = gc_pause_monitor()
+    orig: Callable[..., int] = gc.collect
     col: GCCollector = GCCollector()
     assert monitor._gc_hook not in gc.callbacks
     col.start()
@@ -29,10 +32,12 @@ def test_start_installs_and_stop_removes_hooks() -> None:
     assert gc.callbacks.count(monitor._gc_hook) == 1
     assert not any(isinstance(getattr(cb, "__self__", None), GCCollector) for cb in gc.callbacks)
     assert forksafe._registry.count(col._reset_after_fork) == 1
+    assert gc.collect is not orig
     col.stop()
     assert monitor._gc_hook not in gc.callbacks
     assert listener not in monitor._listeners
     assert col._reset_after_fork not in forksafe._registry
+    assert gc.collect is orig
     # Restart must not leave a duplicate listener behind.
     col.start()
     try:
@@ -43,15 +48,61 @@ def test_start_installs_and_stop_removes_hooks() -> None:
     assert listener not in monitor._listeners
 
 
+def test_stop_preserves_later_gc_collect_wrapper() -> None:
+    orig: Callable[..., int] = gc.collect
+    col: GCCollector = GCCollector()
+    col.start()
+    patched: Callable[..., int] = gc.collect
+
+    def later_wrapper(generation: int = 2) -> int:
+        return patched(generation)
+
+    gc.collect = later_wrapper
+    try:
+        col.stop()
+        assert gc.collect is later_wrapper
+        # Restart must not re-wrap the later wrapper (that cycles through the
+        # old bound _patched_collect and raises RecursionError on collect).
+        col.start()
+        try:
+            collected: int = gc.collect()
+            assert isinstance(collected, int)
+            assert col._explicit_count == 1
+        finally:
+            col.stop()
+        assert gc.collect is later_wrapper
+    finally:
+        gc.collect = orig
+
+
 def test_reset_after_fork_clears_in_flight_state() -> None:
     col: GCCollector = GCCollector()
     col.start()
     try:
         gc.collect()
         col._pause_count[0] = 5
+        assert col._explicit_count == 1
         col._reset_after_fork()
+        assert col._explicit_count == 0
         assert col._pause_count == [0, 0, 0]
         assert col._pause_total_ns == [0, 0, 0]
+    finally:
+        col.stop()
+
+
+def test_explicit_collects_counted_on_config_sample() -> None:
+    col: GCCollector = GCCollector()
+    col.start()
+    try:
+        gc.collect()
+        gc.collect(0)
+        assert col._explicit_count == 2
+        # The gc.config sample comes last and carries the window's explicit calls in gc-samples.
+        config_handle: mock.MagicMock = _snapshot_handles(col)[-1]
+        config_handle.push_frame.assert_called_once_with("gc.config", "gc", 0, 0)
+        config_handle.push_gctime.assert_called_once_with(0, 2)
+        config_handle.flush_sample.assert_called_once()
+        assert col._explicit_count == 0
     finally:
         col.stop()
 
@@ -64,6 +115,7 @@ def _make_isolated_collector() -> GCCollector:
     col = GCCollector()
     col._pause_count = [0, 0, 0]
     col._pause_total_ns = [0, 0, 0]
+    col._explicit_count = 0
     return col
 
 
@@ -88,30 +140,68 @@ def test_on_pause_records_pause_gctime() -> None:
         mock_ddup.SampleHandle.assert_not_called()
     handles: list[mock.MagicMock] = _snapshot_handles(col)
 
-    assert len(handles) == 1
+    assert len(handles) == 2
     pause_handle: mock.MagicMock = handles[0]
     pause_handle.push_gctime.assert_called_once_with(1000, 1)
     pause_handle.push_walltime.assert_not_called()
     pause_handle.push_frame.assert_called_once_with("gc.collect[gen=0]", "gc", 0, 0)
     pause_handle.flush_sample.assert_called_once()
     pause_handle.push_alloc.assert_not_called()
+    config_handle: mock.MagicMock = handles[1]
+    config_handle.push_gctime.assert_called_once_with(0, 0)
+    config_handle.push_walltime.assert_not_called()
+    config_handle.push_frame.assert_called_once_with("gc.config", "gc", 0, 0)
 
 
 def test_lock_held_skips_instead_of_waiting() -> None:
     """With the lock held, as on same-thread reentry, each entry point skips its bookkeeping instead of waiting."""
     col: GCCollector = _make_isolated_collector()
+    col._patch_active = True
+    col._orig_collect = gc.collect
     col._pause_count[0] = 1
     col._pause_total_ns[0] = 1000
     assert col._lock.acquire(False)
     try:
         col._on_pause(0, 500)
+        # Skipping the count must not skip the collection.
+        collected: int = col._patched_collect()
+        assert isinstance(collected, int)
         with mock.patch.object(gc_collector, "ddup") as mock_ddup:
             col.snapshot()
             mock_ddup.SampleHandle.assert_not_called()
         assert col._pause_count == [1, 0, 0]
         assert col._pause_total_ns == [1000, 0, 0]
+        assert col._explicit_count == 0
     finally:
         col._lock.release()
+
+
+def test_patch_active_set_before_collect_replacement() -> None:
+    """_patch_active must be True before gc.collect is published on first start."""
+    orig: Callable[..., int] = gc.collect
+    col: GCCollector = GCCollector()
+    active_at_publish: list[bool] = []
+
+    class _CollectModule:
+        """Proxy so assigning gc.collect records _patch_active at publish time."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(gc, name)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name == "collect":
+                active_at_publish.append(getattr(col, "_patch_active", False))
+            setattr(gc, name, value)
+
+    try:
+        with mock.patch.object(gc_collector, "gc", _CollectModule()):
+            col.start()
+        assert active_at_publish == [True]
+        assert col._patch_active is True
+        assert gc.collect is col._installed_collect
+    finally:
+        col.stop()
+        gc.collect = orig
 
 
 def test_snapshot_gctime_equals_total_pause_ns() -> None:
@@ -238,9 +328,24 @@ def test_enable_gc_collector_via_env() -> None:
     assert any(isinstance(col, gc_collector.GCCollector) for col in profiler.Profiler()._profiler._collectors)
 
 
+def test_rollback_after_failed_first_start_restores_gc_collect() -> None:
+    """A first start that fails after wrapping gc.collect must still unwrap it on rollback."""
+    orig: Callable[..., int] = gc.collect
+    col: GCCollector = GCCollector()
+    try:
+        with mock.patch.object(gc_collector, "gc_pause_monitor", side_effect=RuntimeError("no monitor")):
+            with pytest.raises(RuntimeError):
+                col.start()
+        col._rollback_start()
+        assert gc.collect is orig
+    finally:
+        gc.collect = orig
+
+
 @pytest.mark.parametrize("failing_call", ("add_listener", "acquire"))
 def test_rollback_after_failed_start_keeps_other_monitor_reference(failing_call: str) -> None:
     """Rollback releases only a monitor reference this start took, so another user (runtime metrics) keeps its own."""
+    orig: Callable[..., int] = gc.collect
     monitor: GCPauseMonitor = gc_pause_monitor()
     monitor.acquire()
     col: GCCollector = GCCollector()
@@ -251,8 +356,10 @@ def test_rollback_after_failed_start_keeps_other_monitor_reference(failing_call:
         col._rollback_start()
         assert monitor._refcount == 1
         assert monitor._gc_hook in gc.callbacks
+        assert gc.collect is orig
     finally:
         monitor.release()
+        gc.collect = orig
 
 
 def test_lock_is_created_once_and_reset_in_place_after_fork() -> None:
@@ -278,6 +385,75 @@ def test_lock_is_created_once_and_reset_in_place_after_fork() -> None:
         next(reset)
 
 
+def test_wrapped_gc_collect_still_pickles_by_reference() -> None:
+    """Applications pickle gc.collect (multiprocessing pool.apply(gc.collect), dask client.run(gc.collect)).
+
+    A bound method of the collector pickles the collector, and its lock cannot be pickled.
+    """
+    orig: Callable[..., int] = gc.collect
+    col: GCCollector = GCCollector()
+    col.start()
+    try:
+        assert gc.collect is not orig
+        assert pickle.loads(pickle.dumps(gc.collect)) is gc.collect
+    finally:
+        col.stop()
+    assert gc.collect is orig
+
+
+def test_restart_during_patched_collect_does_not_raise_into_the_caller() -> None:
+    """Profiler.stop(); Profiler.start() reuses its collectors.
+
+    An application thread inside gc.collect() between the counter's acquire and release
+    must release the lock it took, so a restart on another thread must not replace it.
+    """
+    col: GCCollector = GCCollector()
+    lock: Any = col._lock
+    col.start()
+
+    class RestartAfterAcquire:
+        """The lock the application thread took; another thread restarts the collector right then."""
+
+        def acquire(self, blocking: bool = True) -> bool:
+            acquired: bool = lock.acquire(blocking)
+            col.stop()
+            col.start()
+            return acquired
+
+        def release(self) -> None:
+            lock.release()
+
+    col._lock = RestartAfterAcquire()  # type: ignore[assignment]
+    try:
+        assert isinstance(gc.collect(), int)
+        assert not lock.locked()
+    finally:
+        col.stop()
+        col._lock = lock
+
+
+def test_patched_collect_forwards_the_caller_arguments() -> None:
+    """The wrapper passes on exactly what the caller gave, so an earlier gc.collect wrapper keeps working."""
+    orig: Callable[..., int] = gc.collect
+    seen: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def app_collect(*args: object, **kwargs: object) -> int:
+        seen.append((args, kwargs))
+        return orig(*args, **kwargs)
+
+    gc.collect = app_collect
+    col: GCCollector = GCCollector()
+    col.start()
+    try:
+        gc.collect()
+        gc.collect(generation=0)
+        assert seen == [((), {}), ((), {"generation": 0})]
+        assert col._explicit_count == 2
+    finally:
+        col.stop()
+        gc.collect = orig
+
+
 @pytest.mark.subprocess(err=None)
 def test_real_fork_resets_gc_state_in_the_child_only() -> None:
     # Fork for real while another thread holds the collector's and the monitor's locks. The child must reset both,
@@ -301,8 +477,13 @@ def test_real_fork_resets_gc_state_in_the_child_only() -> None:
     gc.collect(0)
     # Stands in for a collection another thread had started when the process forked.
     monitor._start_ns[2] = 1
-    parent_collector: tuple[list[int], list[int]] = (list(col._pause_count), list(col._pause_total_ns))
+    parent_collector: tuple[list[int], list[int], int] = (
+        list(col._pause_count),
+        list(col._pause_total_ns),
+        col._explicit_count,
+    )
     parent_monitor: tuple[int, int, int] = (monitor._count, monitor._total_ns, monitor._max_ns)
+    assert parent_collector[2] == 2
     assert sum(parent_collector[0]) == parent_monitor[0] >= 2
 
     locks_held: threading.Event = threading.Event()
@@ -323,9 +504,11 @@ def test_real_fork_resets_gc_state_in_the_child_only() -> None:
         try:
             assert col._pause_count == [0, 0, 0]
             assert col._pause_total_ns == [0, 0, 0]
+            assert col._explicit_count == 0
             assert monitor._start_ns == [0, 0, 0]
             assert (monitor._count, monitor._total_ns, monitor._max_ns) == (0, 0, 0)
             gc.collect(0)
+            assert col._explicit_count == 1
             assert sum(col._pause_count) == monitor._count >= 1
             assert sum(col._pause_total_ns) == monitor._total_ns >= monitor._max_ns
             exit_code = 0
@@ -350,9 +533,11 @@ def test_real_fork_resets_gc_state_in_the_child_only() -> None:
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
     try:
-        assert (list(col._pause_count), list(col._pause_total_ns)) == parent_collector
+        assert (list(col._pause_count), list(col._pause_total_ns), col._explicit_count) == parent_collector
         assert (monitor._count, monitor._total_ns, monitor._max_ns) == parent_monitor
         assert monitor._start_ns[2] == 1
+        gc.collect(0)
+        assert col._explicit_count == 3
     finally:
         col.stop()
 
@@ -365,7 +550,8 @@ def test_real_fork_resets_gc_state_in_the_child_only() -> None:
 )
 def test_gc_exported_counts_and_durations() -> None:
     # Check the exported values, not only that gc-time samples exist: one generation's pauses export as one sample
-    # carrying their count (gc-samples) and summed duration (gc-time).
+    # carrying their count (gc-samples) and summed duration (gc-time), and the explicit gc.collect() count rides on
+    # the gc.config sample, whose gc-time is zero.
     import gc
     import os
 
@@ -391,11 +577,13 @@ def test_gc_exported_counts_and_durations() -> None:
             gc.collect(0)
         gen0_pauses: int = col._pause_count[0]
         gen0_total_ns: int = col._pause_total_ns[0]
+        explicit_calls: int = col._explicit_count
         col.snapshot()
     finally:
         col.stop()
     ddup.upload()
 
+    assert explicit_calls == 3
     assert gen0_pauses >= 2
     profile: pprof_pb2.Profile = pprof_utils.parse_newest_profile(output_filename)
     gc_time: int = pprof_utils.get_sample_type_index(profile, "gc-time")
@@ -405,3 +593,8 @@ def test_gc_exported_counts_and_durations() -> None:
     assert len(gen0) == 1, gen0
     assert gen0[0].value[gc_samples] == gen0_pauses
     assert gen0[0].value[gc_time] == gen0_total_ns
+
+    config: list[pprof_pb2.Sample] = pprof_utils.get_samples_with_function(profile, profile.sample, "gc.config")
+    assert len(config) == 1, config
+    assert config[0].value[gc_samples] == explicit_calls
+    assert config[0].value[gc_time] == 0
