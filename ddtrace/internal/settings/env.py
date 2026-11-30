@@ -80,8 +80,8 @@ _resolving_thread: Optional[int] = None
 # not survive the fork, so the child's first configuration lookup would wait on it forever. Recreating the
 # lock and clearing the vanished owner lets the child re-resolve; `_resolved` is inherited untouched, so a
 # registry that finished installing stays installed.
-def _after_fork_in_child() -> None:
-    """Reset the resolution state in a forked child; see the comment above."""
+def after_fork_in_child() -> None:
+    """Reset the resolution state in a forked child; idempotent, see the comments at the registration sites."""
     global _resolution_lock, _resolving_thread
     _resolution_lock = _allocate_lock()
     _resolving_thread = None
@@ -91,10 +91,13 @@ def _after_fork_in_child() -> None:
 # with the first lock acquisition, which can happen while ddtrace itself is still importing (the registry
 # module reads configuration as it loads), so the hook must exist from this module's import. And this module
 # loads before the logger: forksafe's imports reach the native and settings packages, which would both cycle
-# here and drag the native extension into the standalone future of this module. The hook is trivially
-# order-independent — it resets state no other fork hook touches. Like forksafe, register only where fork is.
+# here and drag the native extension into the standalone future of this module. ddtrace.internal.entry_points
+# registers this same reset with forksafe's shared child-hook registry too (see there), so fork paths that run
+# ddtrace's hooks instead of os.fork — uWSGI spawns workers with a C-level fork — reset it as well. The reset
+# is idempotent, so an ordinary os.fork child that runs both is unaffected. Like forksafe, register only
+# where fork is.
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_after_fork_in_child)
+    os.register_at_fork(after_in_child=after_fork_in_child)
 
 
 def _is_resolved() -> bool:
