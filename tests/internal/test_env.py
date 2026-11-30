@@ -609,18 +609,27 @@ def test_reentrant_lookup_during_the_load_does_not_deadlock(monkeypatch, unregis
     assert env_module.get_aliases(canonical) == [legacy]
 
 
-def test_after_fork_in_child_replaces_a_held_lock(monkeypatch, unregistered_env):
+def test_after_fork_reset_replaces_a_held_lock(monkeypatch, unregistered_env):
     """The child-side hook must leave an unlocked lock and no owner, whatever the fork interrupted."""
     orphaned = env_module._allocate_lock()
     orphaned.acquire()  # held by a thread that does not exist in the child
     monkeypatch.setattr(env_module, "_resolution_lock", orphaned)
     monkeypatch.setattr(env_module, "_resolving_thread", 12345)
 
-    env_module._after_fork_in_child()
+    env_module.after_fork_in_child()
 
     assert env_module._resolving_thread is None
     with env_module._resolution_lock:
         pass  # the fresh lock is unlocked
+
+
+def test_after_fork_reset_is_registered_with_the_shared_child_hooks():
+    """uWSGI-style C-level forks run ddtrace's shared child-hook registry, not the stdlib os.fork hooks."""
+    from ddtrace.internal import forksafe
+    import ddtrace.internal.entry_points  # noqa: F401 -- importing it performs the registration
+    from ddtrace.internal.settings.env import after_fork_in_child
+
+    assert after_fork_in_child in forksafe._registry
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
