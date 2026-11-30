@@ -31,12 +31,13 @@ NATIVE_DIR = ROOT / "src" / "native"
 # One scan tokenizes comments and literals together so neither can be misread as the other: a
 # "//" inside a URL string literal is not a comment, and a "ddtrace..." quoted in a doc comment
 # is not a literal. Block comments are assumed not to nest. The string alternatives capture the
-# literal's content; comment and char-literal matches are skipped.
+# literal's content; comment and char-literal matches are skipped. A hashed raw string closes
+# only on a quote followed by the same number of hashes that opened it.
 TOKENS = re.compile(
     r"//[^\n]*"
     r"|/\*.*?\*/"
     r"|\b(?:br|rb|r)\"(?P<raw>[^\"]*)\""
-    r"|\b(?:br|rb|r)#+\"(?P<hashed>(?:[^\"]|\"(?!#))*)\"#+"
+    r"|\b(?:br|rb|r)(?P<hashes>#+)\"(?P<hashed>.*?)\"(?P=hashes)"
     r"|b?\"(?P<plain>(?:[^\"\\]|\\.)*)\""
     r"|'(?:[^'\\\n]|\\.)'",
     re.DOTALL,

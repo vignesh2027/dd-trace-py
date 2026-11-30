@@ -141,6 +141,14 @@ def test_reads_raw_string_content_not_the_code_inside_it(native_root: pathlib.Pa
     ]
 
 
+def test_raw_strings_close_on_the_same_hashes_that_opened_them(native_root: pathlib.Path) -> None:
+    # r##"..."## may quote an inner "#; closing on any quote followed by a hash would end the
+    # string early, shift token boundaries, and read the later ddtrace literal as code.
+    _write(native_root, "hashes.rs", 'let doc = r##"some "# text"##; py.import("ddtrace.x")?;\n')
+
+    assert _MODULE.find_violations(native_root) == ["hashes.rs:1: string literal names a ddtrace module"]
+
+
 def test_a_quote_char_literal_does_not_swallow_a_later_string(native_root: pathlib.Path) -> None:
     _write(native_root, "chars.rs", 'let quote = \'"\'; let event = "ddtrace.event.name";\n')
 
