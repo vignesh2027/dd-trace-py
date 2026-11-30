@@ -135,3 +135,11 @@ def test_a_quote_char_literal_does_not_swallow_a_later_string(native_root: pathl
     _write(native_root, "chars.rs", 'let quote = \'"\'; let event = "ddtrace.event.name";\n')
 
     assert _MODULE.find_violations(native_root) == ["chars.rs:1: string literal names a ddtrace module"]
+
+
+def test_a_multi_line_string_does_not_hide_a_later_literal(native_root: pathlib.Path) -> None:
+    # Rust string literals may span lines; misreading one shifts quote pairing for the rest of
+    # the file, so the later ddtrace literal would be read as code.
+    _write(native_root, "multi.rs", 'let doc = "one\ntwo"; let s = "x"; py.import("ddtrace.x")?;\n')
+
+    assert _MODULE.find_violations(native_root) == ["multi.rs:2: string literal names a ddtrace module"]
