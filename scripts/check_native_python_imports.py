@@ -49,16 +49,10 @@ MODULE_ARG = re.compile(r"module\s*=\s*\Z")
 PYO3_ATTR = re.compile(r"#\[\s*(?:pyo3::)?(?:pyclass|pymodule|pyo3)\b")
 
 # Literals that predate this check, as (path under src/native, literal) so an entry cannot
-# excuse the same literal in another file. The packb import in span/wire.rs is replaced with the
-# sibling _msgpack import by the packer-split PR, which deletes both wire.rs entries; the wire.rs
-# log message and the context_provider event name mention ddtrace modules without importing them.
-ALLOWED_LITERALS = frozenset(
-    {
-        ("span/wire.rs", "ddtrace.internal._encoding"),
-        ("span/wire.rs", "ddtrace.internal._encoding.packb is unavailable"),
-        ("context_provider.rs", "ddtrace.context_provider.activate"),
-    }
-)
+# excuse the same literal in another file. The context_provider event name is dispatched to
+# Python through core, not imported; the wire.rs packb import this set used to carry was
+# replaced with the sibling _msgpack import.
+ALLOWED_LITERALS = frozenset({("context_provider.rs", "ddtrace.context_provider.activate")})
 
 
 def _content(token: re.Match[str]) -> str | None:

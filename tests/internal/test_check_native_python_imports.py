@@ -96,16 +96,6 @@ def test_a_double_slash_in_a_string_is_not_a_comment(native_root: pathlib.Path) 
 
 
 def test_allows_grandfathered_literals_only_in_their_file(native_root: pathlib.Path) -> None:
-    _write(
-        native_root,
-        "span/wire.rs",
-        "\n".join(
-            [
-                'let packb = py.import("ddtrace.internal._encoding")?;',
-                'log_meta_struct_drop("ddtrace.internal._encoding.packb is unavailable");',
-            ]
-        ),
-    )
     _write(native_root, "context_provider.rs", 'const ACTIVATE_EVENT: &str = "ddtrace.context_provider.activate";\n')
     _write(
         native_root,
