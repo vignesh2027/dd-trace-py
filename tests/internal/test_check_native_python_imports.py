@@ -5,15 +5,12 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 import types
-from typing import Optional
 
 import pytest
 
 
 _SCRIPT_PATH: pathlib.Path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "check_native_python_imports.py"
-_SPEC: Optional[importlib.machinery.ModuleSpec] = importlib.util.spec_from_file_location(
-    "check_native_python_imports", _SCRIPT_PATH
-)
+_SPEC = importlib.util.spec_from_file_location("check_native_python_imports", _SCRIPT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _MODULE: types.ModuleType = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
@@ -30,39 +27,41 @@ def _write(root: pathlib.Path, name: str, source: str) -> None:
     (root / name).write_text(source, encoding="utf-8")
 
 
-def test_flags_every_import_call_form(native_root: pathlib.Path) -> None:
+def test_flags_every_ddtrace_literal_with_its_line(native_root: pathlib.Path) -> None:
     _write(
         native_root,
         "real.rs",
         "\n".join(
             [
-                'let ok = py.import("json")?;',
-                'py.import("ddtrace.internal.logger")?;',
-                'PyModule::import(m.py(), "ddtrace.internal.logger")?;',
-                'self_.import(intern!(py, "ddtrace.other"));',
-                'import_bound(py, "ddtrace._trace.span");',
+                'let module = "ddtrace.internal.logger";',  # module =, but no pyo3 attribute
+                'let cached = sys_modules.get("ddtrace.internal.utils");',
+                'py.import(name.unwrap_or("ddtrace._trace.span"))?;',
+                'let byte = b"ddtrace.internal.logger";',
             ]
         ),
     )
 
-    violations = _MODULE.find_violations(native_root)
-
-    assert violations == [
-        "real.rs:2: imports a ddtrace module",
-        "real.rs:3: imports a ddtrace module",
-        "real.rs:4: imports a ddtrace module",
-        "real.rs:5: imports a ddtrace module",
+    assert _MODULE.find_violations(native_root) == [
+        "real.rs:1: string literal names a ddtrace module",
+        "real.rs:2: string literal names a ddtrace module",
+        "real.rs:3: string literal names a ddtrace module",
+        "real.rs:4: string literal names a ddtrace module",
     ]
 
 
-def test_ignores_sibling_and_allowed_imports(native_root: pathlib.Path) -> None:
+def test_allows_the_pyo3_module_attribute(native_root: pathlib.Path) -> None:
     _write(
         native_root,
-        "ok.rs",
+        "attr.rs",
         "\n".join(
             [
-                'let sibling = py.import("_msgpack")?;',
-                'let allowed = py.import("ddtrace.internal._encoding")?;',
+                '#[pyclass(name = "TraceBuffer", module = "ddtrace.internal._native")]',
+                "pub struct TraceBuffer;",
+                "#[pyo3::pyclass(",
+                '    name = "Context",',
+                '    module = "ddtrace._trace.context",',
+                ")]",
+                "pub struct Context;",
             ]
         ),
     )
@@ -70,57 +69,7 @@ def test_ignores_sibling_and_allowed_imports(native_root: pathlib.Path) -> None:
     assert _MODULE.find_violations(native_root) == []
 
 
-def test_ignores_plain_string_literals(native_root: pathlib.Path) -> None:
-    _write(
-        native_root,
-        "strings.rs",
-        "\n".join(
-            [
-                '#[pyclass(module = "ddtrace.internal._native")]',
-                "struct Extension;",
-                'let event = "ddtrace.event.name";',
-                'let esc = "import(\\"ddtrace.z\\")";',
-            ]
-        ),
-    )
-
-    assert _MODULE.find_violations(native_root) == []
-
-
-def test_raw_string_content_cannot_trigger_the_check(native_root: pathlib.Path) -> None:
-    _write(
-        native_root,
-        "raw.rs",
-        "\n".join(
-            [
-                'const EXAMPLE: &str = r#"py.import("ddtrace.internal.logger")"#;',
-                'let byte = br#"PyModule::import(py, "ddtrace.x")"#;',
-                'let also = r##"import_bound("ddtrace.y")"##;',
-            ]
-        ),
-    )
-
-    assert _MODULE.find_violations(native_root) == []
-
-
-def test_flags_import_after_string_containing_double_slash(native_root: pathlib.Path) -> None:
-    # Comment stripping must not start inside a string literal: the // in the URL would swallow the
-    # rest of the line and hide the real import below.
-    _write(
-        native_root,
-        "url.rs",
-        "\n".join(
-            [
-                'let url = "https://example.test";',
-                'py.import("ddtrace.internal.logger")?;',
-            ]
-        ),
-    )
-
-    assert _MODULE.find_violations(native_root) == ["url.rs:2: imports a ddtrace module"]
-
-
-def test_ignores_line_and_nested_block_comments(native_root: pathlib.Path) -> None:
+def test_ignores_ddtrace_names_in_comments(native_root: pathlib.Path) -> None:
     _write(
         native_root,
         "comments.rs",
@@ -128,8 +77,8 @@ def test_ignores_line_and_nested_block_comments(native_root: pathlib.Path) -> No
             [
                 '// py.import("ddtrace.a")',
                 '/* PyModule::import(py, "ddtrace.b") */',
-                '/* outer /* py.import("ddtrace.c") */ still a comment */',
-                'let x = 1; // trailing: import_bound("ddtrace.d")',
+                '/// `core.dispatch("ddtrace.c.activate", (self, ctx))` -- quoted, not imported.',
+                'let url = "https://example.test";',
             ]
         ),
     )
@@ -137,94 +86,52 @@ def test_ignores_line_and_nested_block_comments(native_root: pathlib.Path) -> No
     assert _MODULE.find_violations(native_root) == []
 
 
-def test_char_literals_with_paren_or_quote_do_not_confuse_the_scan(native_root: pathlib.Path) -> None:
+def test_a_double_slash_in_a_string_is_not_a_comment(native_root: pathlib.Path) -> None:
+    # Comment stripping must not start inside a string literal: the // in the URL would swallow
+    # the rest of the line and hide the real import on it.
+    _write(native_root, "url.rs", 'let url = "https://example.test"; py.import("ddtrace.internal.logger")?;\n')
+
+    assert _MODULE.find_violations(native_root) == ["url.rs:1: string literal names a ddtrace module"]
+
+
+def test_allows_grandfathered_literals(native_root: pathlib.Path) -> None:
     _write(
         native_root,
-        "chars.rs",
+        "ok.rs",
         "\n".join(
             [
-                "let paren = ')';",
-                "let quote = '\"';",
-                "let lifetime = &'static str;",
-                'py.import("ddtrace.internal.logger")?;',
+                'let packb = py.import("ddtrace.internal._encoding")?;',
+                'const ACTIVATE_EVENT: &str = "ddtrace.context_provider.activate";',
+                'log_meta_struct_drop("ddtrace.internal._encoding.packb is unavailable");',
+                'let sibling = py.import("_msgpack")?;',
+                'let temp = format!("ddtrace-pkg-{}", id);',
             ]
         ),
     )
 
-    assert _MODULE.find_violations(native_root) == ["chars.rs:4: imports a ddtrace module"]
+    assert _MODULE.find_violations(native_root) == []
 
 
-def test_flags_import_whose_earlier_argument_has_a_closing_paren(native_root: pathlib.Path) -> None:
+def test_reads_raw_string_content_not_the_code_inside_it(native_root: pathlib.Path) -> None:
     _write(
         native_root,
-        "nested.rs",
+        "raw.rs",
         "\n".join(
             [
-                'PyModule::import(m.py(), "ddtrace.internal.logger")?;',
-                'py.import(format!("{}", x), "ddtrace.other")?;',
-            ]
-        ),
-    )
-
-    assert _MODULE.find_violations(native_root) == [
-        "nested.rs:1: imports a ddtrace module",
-        "nested.rs:2: imports a ddtrace module",
-    ]
-
-
-def test_flags_import_despite_escaped_quote_in_an_earlier_argument(native_root: pathlib.Path) -> None:
-    _write(
-        native_root,
-        "escape.rs",
-        'py.import(name.unwrap_or("\\")"), "ddtrace.internal.logger")?;\n',
-    )
-
-    assert _MODULE.find_violations(native_root) == ["escape.rs:1: imports a ddtrace module"]
-
-
-def test_flags_import_after_byte_string_with_escaped_quote(native_root: pathlib.Path) -> None:
-    # An ordinary byte string is not raw: its escaped quote must not close it early, or the // in
-    # its content is read as a comment that hides the real import.
-    _write(native_root, "byte.rs", 'let _ = b"\\"//"; py.import("ddtrace.internal.logger")?;\n')
-
-    assert _MODULE.find_violations(native_root) == ["byte.rs:1: imports a ddtrace module"]
-
-
-def test_flags_import_honoring_raw_string_delimiters_in_arguments(native_root: pathlib.Path) -> None:
-    # The quotes and parens inside a raw string literal among the arguments must not end the string
-    # or the import call before the module name is reached.
-    _write(
-        native_root,
-        "rawarg.rs",
-        "\n".join(
-            [
-                'PyModule::import({ let _ = r#"\\")"#; py }, "ddtrace.internal.logger")?;',
-                'py.import(r#"))("#, "ddtrace.other")?;',
-                'let _ = r#"py.import("ddtrace.notreal")"#;',
+                'let doc = r#"py.import("ddtrace.internal.logger")"#;',
+                'let path = r"ddtrace._trace.span";',
+                'let byte = br#"ddtrace.b"#;',
             ]
         ),
     )
 
     assert _MODULE.find_violations(native_root) == [
-        "rawarg.rs:1: imports a ddtrace module",
-        "rawarg.rs:2: imports a ddtrace module",
+        "raw.rs:2: string literal names a ddtrace module",
+        "raw.rs:3: string literal names a ddtrace module",
     ]
 
 
-def test_masks_preserve_length_and_newlines() -> None:
-    source = "\n".join(
-        [
-            'let s = r#"py.import("ddtrace.x")"#;',
-            "// comment",
-            'let u = "https://x.test";',
-            "let c = ')';",
-        ]
-    )
-    code_view, args_view = _MODULE._masked_views(source)
+def test_a_quote_char_literal_does_not_swallow_a_later_string(native_root: pathlib.Path) -> None:
+    _write(native_root, "chars.rs", 'let quote = \'"\'; let event = "ddtrace.event.name";\n')
 
-    assert len(code_view) == len(source) == len(args_view)
-    assert code_view.count("\n") == source.count("\n") == args_view.count("\n")
-    # Line numbers come from counting newlines before a match, so they must be identical in every
-    # view at the same offset.
-    for a, b, c in zip(source, code_view, args_view):
-        assert (a == "\n") == (b == "\n") == (c == "\n")
+    assert _MODULE.find_violations(native_root) == ["chars.rs:1: string literal names a ddtrace module"]
