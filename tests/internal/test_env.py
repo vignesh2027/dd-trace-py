@@ -267,13 +267,14 @@ def test_get_config_falls_back_to_alias_in_fleet_config(monkeypatch):
     assert val == "from-fleet"
 
 
-def _run_python(code: str, env: dict[str, str]) -> str:
+def _run_python(code: str, env: dict[str, str], timeout: float = 120) -> str:
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code)],
         env={**os.environ, **env},
         capture_output=True,
         text=True,
         check=True,
+        timeout=timeout,
     )
     return result.stdout.strip()
 
@@ -606,3 +607,73 @@ def test_reentrant_lookup_during_the_load_does_not_deadlock(monkeypatch, unregis
     assert observed["nested_value"] is None
     assert env_module._resolved and env_module._SUPPORTED_CONFIGURATIONS is not None
     assert env_module.get_aliases(canonical) == [legacy]
+
+
+def test_after_fork_in_child_replaces_a_held_lock(monkeypatch, unregistered_env):
+    """The child-side hook must leave an unlocked lock and no owner, whatever the fork interrupted."""
+    orphaned = env_module._allocate_lock()
+    orphaned.acquire()  # held by a thread that does not exist in the child
+    monkeypatch.setattr(env_module, "_resolution_lock", orphaned)
+    monkeypatch.setattr(env_module, "_resolving_thread", 12345)
+
+    env_module._after_fork_in_child()
+
+    assert env_module._resolving_thread is None
+    with env_module._resolution_lock:
+        pass  # the fresh lock is unlocked
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_fork_during_resolution_does_not_deadlock_the_child():
+    """A fork while another thread holds the resolution lock must not block the child's first lookup."""
+    canonical, legacy = "DD_SERVICE_FAKE", "DD_SERVICE_FAKE_LEGACY"
+    out = _run_python(
+        f"""
+        import importlib.util
+        import os
+        import signal
+        import sys
+        import types
+
+        # Load env.py on its own: the standalone module registers its own after-fork hook, and the
+        # fork happens in a plain interpreter, with no ddtrace machinery to interfere with it.
+        spec = importlib.util.spec_from_file_location("standalone_env", {env_module.__file__!r})
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert "ddtrace" not in sys.modules
+
+        # The provider the child installs when it re-resolves.
+        mod._load_entry_point_module = lambda group: types.SimpleNamespace(
+            SUPPORTED_CONFIGURATIONS=frozenset({{{canonical!r}}}),
+            CONFIGURATION_ALIASES={{{canonical!r}: [{legacy!r}]}},
+            DEPRECATED_CONFIGURATIONS=frozenset(),
+            SENSITIVE_CONFIGURATIONS=frozenset(),
+        )
+
+        # Another thread was mid-resolution when the fork happened: the child inherits its held lock,
+        # an owner that no longer exists, and an unresolved registry.
+        orphaned = mod._allocate_lock()
+        orphaned.acquire()
+        mod._resolution_lock = orphaned
+        mod._resolving_thread = 0x7E57ED
+        mod._resolved = False
+        mod._SUPPORTED_CONFIGURATIONS = None
+
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(30)  # never hang: exit 42 if resolving deadlocks
+            signal.signal(signal.SIGALRM, lambda *_: os._exit(42))
+            try:
+                mod._resolve()
+                ok = mod.get_aliases({canonical!r}) == [{legacy!r}]
+            except BaseException:
+                ok = False
+            os._exit(0 if ok else 3)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        print("ok")
+        """,
+        {},
+        timeout=60,
+    )
+    assert out == "ok"
