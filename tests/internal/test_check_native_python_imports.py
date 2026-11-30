@@ -182,6 +182,35 @@ def test_flags_import_despite_escaped_quote_in_an_earlier_argument(native_root: 
     assert _MODULE.find_violations(native_root) == ["escape.rs:1: imports a ddtrace module"]
 
 
+def test_flags_import_after_byte_string_with_escaped_quote(native_root: pathlib.Path) -> None:
+    # An ordinary byte string is not raw: its escaped quote must not close it early, or the // in
+    # its content is read as a comment that hides the real import.
+    _write(native_root, "byte.rs", 'let _ = b"\\"//"; py.import("ddtrace.internal.logger")?;\n')
+
+    assert _MODULE.find_violations(native_root) == ["byte.rs:1: imports a ddtrace module"]
+
+
+def test_flags_import_honoring_raw_string_delimiters_in_arguments(native_root: pathlib.Path) -> None:
+    # The quotes and parens inside a raw string literal among the arguments must not end the string
+    # or the import call before the module name is reached.
+    _write(
+        native_root,
+        "rawarg.rs",
+        "\n".join(
+            [
+                'PyModule::import({ let _ = r#"\\")"#; py }, "ddtrace.internal.logger")?;',
+                'py.import(r#"))("#, "ddtrace.other")?;',
+                'let _ = r#"py.import("ddtrace.notreal")"#;',
+            ]
+        ),
+    )
+
+    assert _MODULE.find_violations(native_root) == [
+        "rawarg.rs:1: imports a ddtrace module",
+        "rawarg.rs:2: imports a ddtrace module",
+    ]
+
+
 def test_masks_preserve_length_and_newlines() -> None:
     source = "\n".join(
         [

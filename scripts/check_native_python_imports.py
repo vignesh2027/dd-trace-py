@@ -24,9 +24,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = ROOT / "src" / "native"
 
-# A raw or byte-raw string opening: r, b, br or rb (a word boundary keeps the r of an identifier
-# like `logger` from reading as a prefix), then the hashes that size the closing delimiter.
-RAW_STRING_OPEN = re.compile(r"\b(?:br|rb|b|r)(#*)\"")
+# A raw (or byte-raw) string opening: r, br or rb (a word boundary keeps the r of an identifier
+# like `logger` from reading as a prefix), then the hashes that size the closing delimiter. Plain
+# and byte strings escape their contents, so they go through the escape-aware branch instead.
+RAW_STRING_OPEN = re.compile(r"\b(?:br|rb|r)(#*)\"")
 CHAR_LITERAL = re.compile(r"'(?:[^'\\\n]|\\.)'")
 IMPORT_CALL = re.compile(r"\bimport(?:_bound)?\s*\(")
 
@@ -115,12 +116,23 @@ def _argument_literals(source: str, start: int) -> Iterator[str]:
 
     An earlier argument can itself contain a closing parenthesis, such as the receiver in
     "import(m.py(), "ddtrace...")" or a macro like "intern!(py, "ddtrace...")", so the call ends
-    where the parenthesis depth returns to zero, not at the first ")".
+    where the parenthesis depth returns to zero, not at the first ")". Raw string literals are
+    skipped by their own delimiter: their content can hold quotes and parens that must not end the
+    string or the call.
     """
     depth = 1
     i = start
     while i < len(source):
         char = source[i]
+        raw = RAW_STRING_OPEN.match(source, i)
+        if raw is not None:
+            closer = '"' + raw.group(1)
+            end = source.find(closer, raw.end())
+            if end == -1:
+                return
+            yield source[raw.end() : end]
+            i = end + len(closer)
+            continue
         if char == '"':
             end = i + 1
             while end < len(source) and source[end] != '"':
