@@ -974,24 +974,21 @@ def test_removing_config_restores_env_settings(
 )
 def test_remote_config_profiling_off_stops_gc_collector() -> None:
     # Remote config turning every profiler off stops the GC collector too, instead of leaving a GC-only profiler.
-    import gc
-    from typing import Callable
     from typing import Optional
 
     from ddtrace.internal.profiling import lifecycle
     from ddtrace.internal.profiling import remoteconfig
     from ddtrace.internal.remoteconfig import ConfigMetadata
     from ddtrace.internal.remoteconfig import Payload
-
-    original_collect: Callable[..., int] = gc.collect
-
+    from ddtrace.internal.service import ServiceStatus
     import ddtrace.profiling.auto  # noqa: F401
     from ddtrace.profiling.collector.gc import GCCollector
     from ddtrace.profiling.profiler import Profiler
 
     started: Optional[Profiler] = lifecycle.current_profiler()
     assert started is not None
-    assert any(isinstance(c, GCCollector) for c in started._profiler._collectors)
+    gc_collectors: list[GCCollector] = [c for c in started._profiler._collectors if isinstance(c, GCCollector)]
+    assert len(gc_collectors) == 1
 
     profilers_off: dict[str, bool] = dict.fromkeys(
         ("cpuTime", "wallTime", "heapObjects", "heapSize", "allocations", "exceptions", "locks"), False
@@ -1004,7 +1001,7 @@ def test_remote_config_profiling_off_stops_gc_collector() -> None:
     remoteconfig.ProfilingRCCallback()([payload])
 
     assert lifecycle.current_profiler() is None
-    assert gc.collect is original_collect
+    assert gc_collectors[0].status is ServiceStatus.STOPPED
 
 
 @pytest.mark.subprocess(
@@ -1017,16 +1014,13 @@ def test_remote_config_profiling_off_stops_gc_collector() -> None:
 )
 def test_remote_config_settings_do_not_start_gc_only_profiler() -> None:
     # With profiling disabled and only the GC flag on, a settings-only update must not start a GC-only profiler.
-    import gc
-    from typing import Callable
-
     from ddtrace.internal.profiling import lifecycle
     from ddtrace.internal.profiling import remoteconfig
     from ddtrace.internal.remoteconfig import ConfigMetadata
     from ddtrace.internal.remoteconfig import Payload
+    from ddtrace.internal.runtime.gc_monitor import gc_pause_monitor
     from ddtrace.internal.settings.profiling import config as profiling_config
 
-    original_collect: Callable[..., int] = gc.collect
     payload: Payload = Payload(
         metadata=ConfigMetadata(id="settings", product_name="DEBUG", sha256_hash=None, length=None, tuf_version=1),
         path="datadog/2/DEBUG/settings/config",
@@ -1037,7 +1031,8 @@ def test_remote_config_settings_do_not_start_gc_only_profiler() -> None:
     # The setting is applied, so the update did reach the restart.
     assert profiling_config.max_frames == 32
     assert lifecycle.current_profiler() is None
-    assert gc.collect is original_collect
+    # No GC collector started outside a profiler either: nothing listens for GC pauses.
+    assert not gc_pause_monitor()._listeners
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM not supported on Windows")
