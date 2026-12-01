@@ -1,6 +1,7 @@
 import logging
 import os
 from pathlib import Path
+import signal
 import sys
 import threading
 import time
@@ -525,6 +526,58 @@ def test_reentrant_lookup_during_the_load_does_not_deadlock(monkeypatch, unregis
     assert observed["nested_value"] is None
     assert env_module._resolved and env_module._SUPPORTED_CONFIGURATIONS is not None
     assert env_module.get_aliases(canonical) == [legacy]
+
+
+class _SiblingGreenletBlockedTheThread(Exception):
+    """Raised by the watchdog when a sibling greenlet blocked the OS thread on the resolution lock."""
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="the watchdog needs SIGALRM")
+def test_sibling_greenlet_of_the_resolver_proceeds_unregistered_instead_of_waiting(monkeypatch, unregistered_env):
+    """Under gevent with the unpatched _thread, a greenlet sibling of the resolving one must not wait on the lock.
+
+    Unregistered-not-waiting is deliberate (raised in review: key the guard on a contextvars flag instead). The
+    resolution lock is the raw _thread lock, so a sibling greenlet blocking on it would freeze the OS thread that
+    must resume the resolver: a permanent deadlock. This is a tripwire for a per-greenlet re-entry key that would
+    leave the lock unchanged: the sibling would then block on the lock its own OS thread holds.
+    """
+    gevent = pytest.importorskip("gevent")
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("the watchdog signal is delivered to the main thread only")
+
+    # The premise: unpatched, the ident env compares is the OS thread's, shared by every greenlet on it.
+    assert gevent.spawn(env_module._get_ident).get(timeout=10) == env_module._get_ident()
+
+    # The current (main) greenlet is mid-resolution: it holds the raw lock and owns the resolution. A fresh lock,
+    # so that nothing can leave the module's real one held.
+    monkeypatch.setattr(env_module, "_resolution_lock", env_module._allocate_lock())
+    monkeypatch.setattr(env_module, "_resolving_thread", threading.get_ident())
+
+    def sibling():
+        return env_module.get_aliases("DD_SERVICE"), env_module.register_supported_configurations(
+            {"DD_SERVICE"}, {}, ()
+        )
+
+    def watchdog(signum, frame):
+        raise _SiblingGreenletBlockedTheThread("a sibling greenlet blocked the OS thread on the resolution lock")
+
+    # A gevent timeout cannot fire while the OS thread is blocked on the raw lock: the hub is frozen with it. A
+    # signal interrupts the blocked acquire instead, so a regression fails here rather than hanging the suite.
+    previous_handler = signal.signal(signal.SIGALRM, watchdog)
+    env_module._resolution_lock.acquire()
+    try:
+        signal.alarm(5)
+        try:
+            aliases, registered = gevent.spawn(sibling).get(timeout=10)
+        finally:
+            signal.alarm(0)
+    finally:
+        env_module._resolution_lock.release()
+        signal.signal(signal.SIGALRM, previous_handler)
+
+    assert aliases == ()  # proceeded unregistered, without waiting
+    assert registered is False  # the in-flight resolution wins
+    assert env_module._SUPPORTED_CONFIGURATIONS is None
 
 
 def test_after_fork_reset_replaces_a_held_lock(monkeypatch, unregistered_env):
