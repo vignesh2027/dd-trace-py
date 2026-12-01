@@ -73,6 +73,19 @@ _resolved = False
 _resolution_lock = _allocate_lock()
 # The thread currently inside _resolve, to tell re-entry (the registry module performing an env lookup while
 # it loads) from a concurrent caller: the former must proceed unregistered, the latter must wait.
+#
+# Under gevent, when this module loads before the application monkey-patches (ddtrace's startup, with module
+# cloning), _get_ident and _allocate_lock are the unpatched originals and _get_ident is the OS thread's id,
+# shared by every greenlet on it. A sibling greenlet reaching the check while another greenlet of the same OS
+# thread resolves therefore proceeds unregistered too, by design: it cannot wait. The lock is deliberately
+# the raw one (see above), and a greenlet blocking on it would freeze the very OS thread that must resume the
+# resolver, a permanent deadlock of the hub. Reading that single lookup unregistered is the safe degradation,
+# and the window needs a cooperative switch mid-resolution, which the load does not perform: the entry-point
+# lookup and the provider import do only blocking file I/O, and the nested env reads none. Only the
+# failure-path warning could switch, if a logging handler writes through a patched socket. Keying the check on
+# the greenlet (a contextvars flag, or a patched get_ident) without also replacing the lock would turn that
+# degradation into the deadlock. When this module loads after monkey.patch_all instead, both names are
+# gevent's: get_ident is per greenlet and the lock is green, so sibling greenlets wait like threads do.
 _resolving_thread: Optional[int] = None
 
 
@@ -160,7 +173,8 @@ def _resolve() -> None:
     if _resolved:
         return
     if _resolving_thread == _get_ident():
-        # Re-entry from the load itself (e.g. the load triggers an env lookup).
+        # Re-entry from the load itself (e.g. the load triggers an env lookup), or a sibling greenlet under gevent
+        # with the unpatched _get_ident, which must not wait (see _resolving_thread).
         return
     with _resolution_lock:
         if _is_resolved():
@@ -207,7 +221,9 @@ def register_supported_configurations(
     if _SUPPORTED_CONFIGURATIONS is not None:
         return False
     if _resolving_thread == _get_ident():
-        # Called from inside the entry-point load: the registry it is installing wins.
+        # Called from inside the entry-point load: the registry it is installing wins. Under gevent with the
+        # unpatched _get_ident, a sibling greenlet of the resolving one lands here too and must not wait on the
+        # raw lock, which would deadlock the OS thread (see _resolving_thread); its registration is refused.
         return False
     with _resolution_lock:
         if _is_registered():
