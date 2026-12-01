@@ -65,12 +65,13 @@ def is_trusted(plugin: t.Any) -> bool:
     return True
 
 
-# env.py owns a fork reset for its registry-resolution lock but cannot register it through forksafe: it
-# loads before the logger, and forksafe's imports reach the native and settings packages, which would
-# cycle there. env.py registers the reset with the stdlib os.register_at_fork hook itself, which covers
-# ordinary os.fork, including one while ddtrace is still importing. Registering it here too puts it in
-# the shared child-hook registry, so fork paths that run ddtrace's hooks instead of os.fork — uWSGI
-# spawns workers with a C-level fork and runs forksafe.ddtrace_after_in_child in them — reset it as well.
-# This module is imported before those consumers: products and the integration hooks load it first. The
-# reset is idempotent, so an os.fork child that runs both registrations is unaffected.
+# env.py owns a fork reset for its registry-resolution state (the re-entry flag and the install lock) but
+# cannot register it through forksafe: it loads before the logger, and forksafe's imports reach the native
+# and settings packages, which would cycle there. env.py registers the reset with the stdlib
+# os.register_at_fork hook itself, which covers ordinary os.fork, including one while ddtrace is still
+# importing. Registering it here too puts it in the shared child-hook registry, so fork paths that run
+# ddtrace's hooks instead of os.fork — uWSGI spawns workers with a C-level fork and runs
+# forksafe.ddtrace_after_in_child in them — reset it as well. This module is imported before those
+# consumers: products and the integration hooks load it first. The reset is idempotent, so an os.fork
+# child that runs both registrations is unaffected.
 forksafe.register(after_fork_in_child)
